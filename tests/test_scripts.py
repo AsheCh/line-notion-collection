@@ -25,3 +25,24 @@ def test_extract_page_id_title_ending_with_hex_letter():
     # 標題結尾是 a-f 字母時（如 Page、Cafe），不能被誤併進 ID
     link = "https://www.notion.so/Cafe-fedcba9876543210fedcba9876543210"
     assert setup_db.extract_page_id(link) == "fedcba98-7654-3210-fedc-ba9876543210"
+
+
+def test_social_domains_are_never_fetched(monkeypatch):
+    # 社群網域直接跳過，不能發出任何請求
+    def boom(*a, **k):
+        raise AssertionError("不應該發出請求")
+
+    monkeypatch.setattr(collect.requests, "get", boom)
+    for url in ["https://www.threads.com/share/x", "https://threads.net/@a/post/1",
+                "https://www.instagram.com/p/1", "https://m.facebook.com/a"]:
+        assert "fetch_skipped" in collect.fetch_page_meta(url)
+
+
+def test_parse_cloud_meta():
+    meta = collect._parse_cloud_meta("page_title: A: B\nog_description: 描述")
+    assert meta == {"source": "cloud", "page_title": "A: B", "og_description": "描述"}
+    assert collect._parse_cloud_meta("抓取失敗：HTTP 429")["fetch_error"] == "抓取失敗：HTTP 429"
+
+
+def test_db_schema_has_page_info_field():
+    assert setup_db.DB_SCHEMA["網頁資訊"] == {"rich_text": {}}

@@ -49,8 +49,16 @@ def _plain(rich):
     return "".join(t.get("plain_text", "") for t in rich)
 
 
+# 不自動抓取的社群網域（避免 IP 被封）
+SKIP_FETCH_DOMAINS = ("threads.com", "threads.net", "instagram.com", "facebook.com", "fb.com", "fb.watch")
+
+
 def fetch_page_meta(url: str) -> dict:
-    """盡力抓網頁的 title 與 description；社群連結（IG/FB/Threads）常抓不到，失敗就回空"""
+    """盡力抓網頁的 title 與 description；社群連結（IG/FB/Threads）直接跳過，失敗就回空"""
+    # 2026-11-28：社群網域不抓——短時間大量請求曾讓家裡 IP 被 Threads 封鎖（429）
+    host = re.sub(r"^https?://", "", url or "").split("/")[0].lower()
+    if any(host == d or host.endswith("." + d) for d in SKIP_FETCH_DOMAINS):
+        return {"fetch_skipped": "社群網域不自動抓取"}
     try:
         res = requests.get(
             url,
@@ -74,6 +82,18 @@ def fetch_page_meta(url: str) -> dict:
         )
         if m:
             meta[prop.replace(":", "_")] = html.unescape(m.group(1)).strip()[:400]
+    return meta
+
+
+def _parse_cloud_meta(text: str) -> dict:
+    """解析 worker 寫進「網頁資訊」的文字（每行 key: value，或「抓取失敗：原因」）"""
+    if text.startswith("抓取失敗"):
+        return {"fetch_error": text, "source": "cloud"}
+    meta = {"source": "cloud"}
+    for line in text.splitlines():
+        k, sep, v = line.partition(": ")
+        if sep and k in ("page_title", "og_title", "og_description", "description"):
+            meta[k] = v.strip()
     return meta
 
 
@@ -104,7 +124,11 @@ def cmd_pending(no_fetch: bool):
                 f = files[0]
                 # Notion 簽名網址約 1 小時失效，整理時要當場下載
                 item["image_url"] = (f.get("file") or {}).get("url") or (f.get("external") or {}).get("url")
-            if item["url"] and not no_fetch:
+            # 優先用 bot 收藏時在雲端抓好的「網頁資訊」；沒有才在本機抓（社群網域會被跳過）
+            cloud = _plain(p.get("網頁資訊", {}).get("rich_text", []))
+            if cloud:
+                item["meta"] = _parse_cloud_meta(cloud)
+            elif item["url"] and not no_fetch:
                 item["meta"] = fetch_page_meta(item["url"])
             items.append(item)
         if not data.get("has_more"):

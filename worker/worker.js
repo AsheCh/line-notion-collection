@@ -10,7 +10,7 @@ export default {
 
     // iOS 捷徑端點：不走 LINE、直接收連結（用 SHORTCUT_KEY 驗證）
     if (new URL(request.url).pathname === "/save") {
-      return handleShortcutSave(request, env);
+      return handleShortcutSave(request, env, ctx);
     }
 
     const bodyText = await request.text();
@@ -86,7 +86,12 @@ async function handleEvents(events, env) {
         dups.push(existing.title.startsWith("http") ? "（一則尚未整理的收藏）" : existing.title.slice(0, 50));
         continue;
       }
-      if (await saveToNotion({ url: norm, note, sharer, date }, env)) saved++;
+      const pageId = await saveToNotion({ url: norm, note, sharer, date }, env);
+      if (pageId) {
+        saved++;
+        // 已在 waitUntil 背景中，直接等抓完（失敗不影響收藏）
+        await enrichPageMeta(pageId, norm, env);
+      }
     }
     if ((saved > 0 || dups.length > 0) && env.ENABLE_REPLY !== "0") {
       const parts = [];
@@ -262,12 +267,92 @@ async function saveToNotion(item, env) {
       properties: props,
     }),
   });
-  if (!res.ok) console.log("Notion 寫入失敗", res.status, await res.text());
-  return res.ok;
+  if (!res.ok) {
+    console.log("Notion 寫入失敗", res.status, await res.text());
+    return null;
+  }
+  const page = await res.json();
+  return page.id; // 回傳 page id 供後續補網頁資訊
+}
+
+// ===== 雲端抓網頁資訊（2026-11-28 新增）=====
+// 收藏當下在 Cloudflare 抓一次 title／og 描述，寫進「網頁資訊」欄位。
+// 目的：整理時不必從使用者家裡的網路抓（曾因短時間連抓 Threads 被封 IP）。
+// 每則只抓一次、不重試；失敗只記錄原因，不影響收藏本身。
+
+// 從 HTML 抽出 title、og:title、og:description、description
+export function parseMeta(html) {
+  const meta = {};
+  const decode = (s) =>
+    s
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#0?39;|&#x27;/gi, "'")
+      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+      .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+      .replace(/\s+/g, " ")
+      .trim();
+  const t = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  if (t && decode(t[1])) meta.page_title = decode(t[1]).slice(0, 200);
+  for (const prop of ["og:title", "og:description", "description"]) {
+    const m =
+      html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]+content=["']([^"']*)["']`, "i")) ||
+      html.match(new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${prop}["']`, "i"));
+    if (m && decode(m[1])) meta[prop.replace(":", "_")] = decode(m[1]).slice(0, 400);
+  }
+  return meta;
+}
+
+// 把 meta 轉成寫進 Notion 的純文字（collect.py 會解析回來）
+export function formatMeta(meta, error) {
+  if (error) return `抓取失敗：${error}`;
+  const lines = [];
+  if (meta.page_title) lines.push(`page_title: ${meta.page_title}`);
+  if (meta.og_title) lines.push(`og_title: ${meta.og_title}`);
+  if (meta.og_description) lines.push(`og_description: ${meta.og_description}`);
+  if (meta.description) lines.push(`description: ${meta.description}`);
+  return lines.length ? lines.join("\n") : "抓取失敗：頁面沒有標題或描述";
+}
+
+export async function fetchPageMeta(url) {
+  try {
+    const res = await fetch(url, {
+      redirect: "follow",
+      headers: { "User-Agent": "Mozilla/5.0 (compatible; line-collection-bot/1.0)" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return formatMeta({}, `HTTP ${res.status}`);
+    const html = (await res.text()).slice(0, 300_000);
+    return formatMeta(parseMeta(html));
+  } catch (e) {
+    return formatMeta({}, String(e?.name || e).slice(0, 60));
+  }
+}
+
+async function enrichPageMeta(pageId, url, env) {
+  try {
+    const text = await fetchPageMeta(url);
+    const res = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${env.NOTION_TOKEN}`,
+        "Notion-Version": "2022-06-28",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        properties: { 網頁資訊: { rich_text: [{ text: { content: text.slice(0, 1900) } }] } },
+      }),
+    });
+    if (!res.ok) console.log("網頁資訊寫入失敗", res.status, await res.text());
+  } catch (e) {
+    console.log("網頁資訊抓取例外", String(e));
+  }
 }
 
 // iOS 捷徑端點：POST /save，JSON {key, url, note?, sharer?}，回 JSON 訊息給捷徑通知用
-async function handleShortcutSave(request, env) {
+async function handleShortcutSave(request, env, ctx) {
   let body;
   try {
     body = await request.json();
@@ -287,7 +372,7 @@ async function handleShortcutSave(request, env) {
     return textResp(`🔁 之前收過了：${t}`);
   }
   const date = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Taipei" });
-  const ok = await saveToNotion(
+  const pageId = await saveToNotion(
     {
       url: norm,
       note: (body.note || "").trim(),
@@ -296,7 +381,9 @@ async function handleShortcutSave(request, env) {
     },
     env
   );
-  return textResp(ok ? "✅ 已收進收藏庫" : "❌ 寫入失敗", ok ? 200 : 500);
+  // 網頁資訊放背景抓，捷徑不用多等
+  if (pageId && ctx) ctx.waitUntil(enrichPageMeta(pageId, norm, env));
+  return textResp(pageId ? "✅ 已收進收藏庫" : "❌ 寫入失敗", pageId ? 200 : 500);
 }
 
 // 捷徑通知會直接顯示回應內文，所以回純文字（不回 JSON）

@@ -60,6 +60,7 @@ DB_SCHEMA = {
     "圖片": {"files": {}},
     "摘要": {"rich_text": {}},
     "備註": {"rich_text": {}},
+    "網頁資訊": {"rich_text": {}},  # bot 收藏時在雲端抓的 title／og 描述
     "分享者": {"select": {}},
     "收藏日期": {"date": {}},
     "狀態": {

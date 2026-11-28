@@ -14,7 +14,7 @@
 flowchart LR
     A[LINE 群組<br/>分享連結 / 圖片] -->|Webhook| W
     S[iOS 捷徑<br/>分享選單一鍵收藏] -->|POST /save| W
-    W[Cloudflare Worker<br/>worker/worker.js] -->|驗簽章 → 正規化網址 → 查重| N[(Notion 收藏庫<br/>狀態＝待整理)]
+    W[Cloudflare Worker<br/>worker/worker.js] -->|驗簽章 → 正規化網址 → 查重 → 背景抓網頁資訊| N[(Notion 收藏庫<br/>狀態＝待整理)]
     W -->|回覆：已收 / 收過了 / 搜尋結果| A
     N --> C[collect.py pending]
     C --> L{Claude Code<br/>/organize-collection}
@@ -38,12 +38,14 @@ flowchart LR
   - TikTok 短網址先追轉址，取得真正的影片網址
 - **在 LINE 裡查詢**：1 對 1 聊天打任何字都會搜尋；群組裡要用「找」或「查」開頭。依分類、標題、摘要和備註計分，回傳最相關的前 5 筆。
 - **iOS 捷徑**：在分享選單點一下就收藏，不必開 LINE，用一組金鑰驗證。
-- **AI 整理**：未整理的項目批次交給 Claude Code 判讀，補上標題、分類和摘要。IG、FB、Threads 常讀不到內容，這時改用備註和網域推斷，並在摘要裡註明。
+- **雲端抓網頁資訊**：收藏寫入 Notion 後，Worker 在背景抓一次網頁的 title 和 og 描述，存進「網頁資訊」欄位；抓不到就記下原因（例如 `HTTP 429`）。每則只抓一次、不重試，失敗不影響收藏本身。
+- **AI 整理**：未整理的項目批次交給 Claude Code 判讀，補上標題、分類和摘要。優先使用雲端抓好的網頁資訊；IG、FB、Threads 常讀不到內容，這時改用備註和網域推斷，並在摘要裡註明。
 
 ## 設計重點
 
 - **先回 200，背景再處理**：LINE webhook 等太久會判定逾時並重送，所以 Worker 收到後立刻回應，實際處理放在 `ctx.waitUntil` 裡跑。
 - **收和整理分開**：bot 只負責「快速收、不漏收」；分類和摘要需要判斷力，交給 AI 批次處理。兩邊用 Notion 的「狀態」欄位銜接。
+- **抓取放在雲端、分散在收藏當下**：原本整理時才從本機批次抓網頁，曾在一分鐘內對 Threads 發出四十幾次請求，導致家用網路的 IP 被 Threads 網頁版封鎖（HTTP 429）數天。改成收藏當下由 Worker 抓一次後，請求自然分散在不同時間、從 Cloudflare 發出；本機的 `collect.py` 也不再抓 Threads、IG、FB 網域。
 - **用 Notion 當資料庫**：不用另外架資料庫，收藏內容在手機和電腦上都能直接瀏覽、篩選和編輯。
 - **欄位定義只有一份**：分類清單寫在 `setup_db.py`，由測試確保 `collect.py` 的分類白名單跟它一致。
 
@@ -69,8 +71,8 @@ flowchart LR
 ## 測試
 
 ```bash
-npm test                                   # Worker：網址正規化、查詢判斷、LINE 簽章驗證、搜尋計分
-pip install -r requirements-dev.txt && pytest -q   # 腳本：Notion page ID 解析、分類與 schema 一致性
+npm test                                   # Worker：網址正規化、查詢判斷、LINE 簽章驗證、搜尋計分、網頁資訊抓取
+pip install -r requirements-dev.txt && pytest -q   # 腳本：Notion page ID 解析、分類與 schema 一致性、社群網域跳過、雲端資訊解析
 ```
 
 GitHub Actions 會在每次 push 時跑這兩組測試。
